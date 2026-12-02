@@ -1,0 +1,26 @@
+{
+  "name": "geohash-nearby-discovery",
+  "version": "1.0.0",
+  "description": "Lightweight, privacy-first, zero-server-cost geohash nearby discovery and client-side distance calculation.",
+  "type": "module",
+  "main": "./js/index.js",
+  "exports": {
+    ".": "./js/index.js",
+    "./geohash": "./js/geohash.js",
+    "./distance": "./js/distance.js",
+    "./location": "./js/locationService.js",
+    "./discovery": "./js/discoveryService.js"
+  },
+  "scripts": {
+    "test": "node --test tests/js_geo.test.mjs"
+  },
+  "keywords": [
+    "geohash",
+    "nearby",
+    "distance",
+    "equirectangular",
+    "privacy",
+    "geolocation"
+  ],
+  "license": "MIT"
+}
