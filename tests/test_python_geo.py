@@ -1,4 +1,4 @@
-"""Unit and FastAPI router tests for privacy-first location & geohash discovery."""
+"""Unit and FastAPI router tests for privacy-first full-world location & geohash discovery."""
 
 import unittest
 from fastapi import FastAPI
@@ -8,6 +8,7 @@ from python.fastapi_router import create_nearby_router
 from python.geo import (
     encode_geohash,
     get_geohash_neighbors,
+    get_search_plan,
     get_search_prefixes,
     sanitize_coordinates,
     truncate_coordinate,
@@ -38,38 +39,83 @@ class TestGeohashAndPrivacy(unittest.TestCase):
         self.assertNotIn(center, neighbors)
         self.assertEqual(len(set(neighbors)), 8)
 
-    def test_search_prefixes_include_center_plus_neighbors(self):
+    def test_adaptive_full_world_search_plans(self):
         center = encode_geohash(20.296, 85.825, precision=5)
-        prefixes_5 = get_search_prefixes(center)
-        self.assertEqual(len(prefixes_5), 9)
-        self.assertEqual(prefixes_5[0], center)
-        self.assertTrue(all(len(p) == 5 for p in prefixes_5))
 
-        prefixes_4 = get_search_prefixes(center, max_distance_km=25)
-        self.assertEqual(len(prefixes_4), 9)
-        self.assertTrue(all(len(p) == 4 for p in prefixes_4))
+        p5 = get_search_plan(center, max_distance_km=3)
+        self.assertEqual(p5["mode"], "prefix")
+        self.assertEqual(p5["precision"], 5)
+        self.assertEqual(len(p5["prefixes"]), 9)
+
+        p4 = get_search_plan(center, max_distance_km=15)
+        self.assertEqual(p4["mode"], "prefix")
+        self.assertEqual(p4["precision"], 4)
+
+        p3 = get_search_plan(center, max_distance_km=100)
+        self.assertEqual(p3["mode"], "prefix")
+        self.assertEqual(p3["precision"], 3)
+
+        p2 = get_search_plan(center, max_distance_km=500)
+        self.assertEqual(p2["mode"], "prefix")
+        self.assertEqual(p2["precision"], 2)
+
+        global_plan = get_search_plan(center, max_distance_km=12000)
+        self.assertEqual(global_plan["mode"], "global")
+        self.assertEqual(global_plan["prefixes"], [])
+        self.assertEqual(get_search_prefixes(center, max_distance_km=12000), [])
 
 
 class TestUserStoreAndRouter(unittest.TestCase):
-    def test_user_store_truncates_and_queries_geohash_neighbors(self):
+    def test_user_store_supports_local_and_global_discovery(self):
         store = UserStore(db_path=":memory:", seed_demo=True)
+        store.upsert_user(
+            {
+                "id": "user_tokyo",
+                "name": "Kenji",
+                "age": 29,
+                "city": "Tokyo",
+                "lat": 35.6762,
+                "lng": 139.6503,
+            }
+        )
         updated = store.update_location("user_maya", lat=20.296199, lng=85.824899)
         self.assertEqual(updated["lat"], 20.296)
         self.assertEqual(updated["lng"], 85.825)
         self.assertEqual(len(updated["geohash"]), 5)
 
-        nearby = store.find_nearby_users(
+        # 10 km query stays local
+        local_res = store.find_nearby_users(
             geohash=updated["geohash"],
             exclude_user_id="user_maya",
             max_distance_km=10,
         )
-        ids = {p["id"] for p in nearby["profiles"]}
-        self.assertIn("user_aerin", ids)
-        self.assertIn("user_ananya", ids)
-        self.assertNotIn("user_maya", ids)
-        self.assertNotIn("user_mumbai_far", ids)
+        local_ids = {p["id"] for p in local_res["profiles"]}
+        self.assertIn("user_aerin", local_ids)
+        self.assertNotIn("user_mumbai_far", local_ids)
+        self.assertNotIn("user_tokyo", local_ids)
 
-    def test_fastapi_router_location_and_nearby_discovery(self):
+        # 2000 km query includes Mumbai (~1367 km) but excludes Tokyo (~5700 km)
+        regional_res = store.find_nearby_users(
+            geohash=updated["geohash"],
+            exclude_user_id="user_maya",
+            max_distance_km=2000,
+        )
+        regional_ids = {p["id"] for p in regional_res["profiles"]}
+        self.assertIn("user_mumbai_far", regional_ids)
+        self.assertNotIn("user_tokyo", regional_ids)
+
+        # Worldwide query includes Tokyo as well
+        world_res = store.find_nearby_users(
+            geohash=updated["geohash"],
+            exclude_user_id="user_maya",
+            global_mode=True,
+        )
+        world_ids = {p["id"] for p in world_res["profiles"]}
+        self.assertIn("user_aerin", world_ids)
+        self.assertIn("user_mumbai_far", world_ids)
+        self.assertIn("user_tokyo", world_ids)
+
+    def test_fastapi_router_location_and_worldwide_discovery(self):
         app = FastAPI()
         store = UserStore(db_path=":memory:", seed_demo=True)
         app.include_router(create_nearby_router(store))
@@ -83,19 +129,22 @@ class TestUserStoreAndRouter(unittest.TestCase):
         body = res_put.json()
         self.assertEqual(body["lat"], 20.296)
         self.assertEqual(body["lng"], 85.825)
-        self.assertEqual(len(body["geohash"]), 5)
 
-        res_nearby = client.get(
+        res_local = client.get(
             "/api/users/nearby",
             params={"user_id": "user_test_geo", "geohash": body["geohash"], "max_distance_km": 10},
         )
-        self.assertEqual(res_nearby.status_code, 200)
-        nearby_data = res_nearby.json()
-        self.assertEqual(len(nearby_data["search_prefixes"]), 9)
-        ids = {p["id"] for p in nearby_data["profiles"]}
-        self.assertIn("user_aerin", ids)
-        self.assertNotIn("user_mumbai_far", ids)
-        self.assertNotIn("user_test_geo", ids)
+        self.assertEqual(res_local.status_code, 200)
+        self.assertEqual(res_local.json()["mode"], "prefix")
+        self.assertNotIn("user_mumbai_far", {p["id"] for p in res_local.json()["profiles"]})
+
+        res_world = client.get(
+            "/api/users/nearby",
+            params={"user_id": "user_test_geo", "global": "true"},
+        )
+        self.assertEqual(res_world.status_code, 200)
+        self.assertEqual(res_world.json()["mode"], "global")
+        self.assertIn("user_mumbai_far", {p["id"] for p in res_world.json()["profiles"]})
 
 
 if __name__ == "__main__":

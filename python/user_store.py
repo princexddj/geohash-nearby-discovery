@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from python.geo import encode_geohash, get_search_prefixes, sanitize_coordinates
+from python.geo import encode_geohash, get_search_plan, sanitize_coordinates
 
 
 class UserStore:
@@ -209,25 +209,40 @@ class UserStore:
 
     def find_nearby_users(
         self,
-        geohash: str,
+        geohash: Optional[str] = None,
         exclude_user_id: Optional[str] = None,
         max_distance_km: Optional[float] = None,
+        global_mode: bool = False,
         limit: int = 50,
     ) -> Dict[str, Any]:
         """
-        Zero-cost nearby query using pure string-prefix matching on `geohash`
-        across the current geohash cell and its 8 adjacent neighbors.
+        Zero-cost nearby/worldwide query using adaptive geohash string-prefix matching
+        across the current cell and its 8 neighbors, or global scan for worldwide range.
         """
-        prefixes = get_search_prefixes(geohash, max_distance_km=max_distance_km)
-        like_clauses = " OR ".join(["geohash LIKE ?" for _ in prefixes])
-        params: List[Any] = [f"{p}%" for p in prefixes]
+        plan = get_search_plan(
+            geohash=geohash,
+            max_distance_km=max_distance_km,
+            global_mode=global_mode,
+        )
+        prefixes = plan["prefixes"]
+        params: List[Any] = []
 
-        sql = f"""
-            SELECT * FROM users
-            WHERE incognito = 0
-              AND geohash IS NOT NULL
-              AND ({like_clauses})
-        """
+        if plan["mode"] == "global":
+            sql = """
+                SELECT * FROM users
+                WHERE incognito = 0
+                  AND geohash IS NOT NULL
+            """
+        else:
+            like_clauses = " OR ".join(["geohash LIKE ?" for _ in prefixes])
+            params.extend([f"{p}%" for p in prefixes])
+            sql = f"""
+                SELECT * FROM users
+                WHERE incognito = 0
+                  AND geohash IS NOT NULL
+                  AND ({like_clauses})
+            """
+
         if exclude_user_id:
             sql += " AND id != ?"
             params.append(exclude_user_id)
@@ -239,6 +254,8 @@ class UserStore:
             rows = conn.execute(sql, params).fetchall()
 
         return {
+            "mode": plan["mode"],
+            "precision": plan["precision"],
             "search_prefixes": prefixes,
             "profiles": [self._row_to_dict(r) for r in rows],
         }

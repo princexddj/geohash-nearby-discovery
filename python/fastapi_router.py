@@ -1,5 +1,5 @@
 """
-Drop-in FastAPI router for privacy-first location updates and geohash nearby discovery.
+Drop-in FastAPI router for privacy-first location updates and full-world geohash discovery.
 """
 
 from typing import List, Optional
@@ -28,7 +28,7 @@ class UserUpsertRequest(BaseModel):
     is_verified: Optional[bool] = None
     lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
-    max_distance_km: Optional[int] = Field(default=None, ge=1, le=500)
+    max_distance_km: Optional[int] = Field(default=None, ge=1, le=20050)
     incognito: Optional[bool] = None
 
 
@@ -41,8 +41,9 @@ def create_nearby_router(store: UserStore) -> APIRouter:
         geohash: Optional[str] = Query(default=None, min_length=1, max_length=12),
         lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
         lng: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
-        max_distance_km: Optional[float] = Query(default=None, gt=0.0, le=500.0),
-        limit: int = Query(default=50, ge=1, le=100),
+        max_distance_km: Optional[float] = Query(default=None, gt=0.0, le=20050.0),
+        global_mode: bool = Query(default=False, alias="global"),
+        limit: int = Query(default=50, ge=1, le=200),
     ):
         target_geohash = geohash.strip().lower() if geohash else None
 
@@ -55,10 +56,10 @@ def create_nearby_router(store: UserStore) -> APIRouter:
             if current_user and current_user.get("geohash"):
                 target_geohash = current_user["geohash"]
 
-        if not target_geohash:
+        if not target_geohash and not global_mode:
             raise HTTPException(
                 status_code=400,
-                detail="Provide geohash, lat/lng, or a user_id with a stored location",
+                detail="Provide geohash, lat/lng, user_id with stored location, or global=true",
             )
 
         try:
@@ -66,13 +67,16 @@ def create_nearby_router(store: UserStore) -> APIRouter:
                 geohash=target_geohash,
                 exclude_user_id=user_id,
                 max_distance_km=max_distance_km,
+                global_mode=global_mode,
                 limit=limit,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
         return {
-            "geohash": target_geohash,
+            "geohash": target_geohash or "",
+            "mode": result["mode"],
+            "precision": result["precision"],
             "search_prefixes": result["search_prefixes"],
             "count": len(result["profiles"]),
             "profiles": result["profiles"],

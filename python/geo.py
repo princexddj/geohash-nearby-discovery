@@ -1,12 +1,16 @@
 """
-Privacy-first, zero-cost geospatial utilities using standard Base32 Geohash.
-No external geospatial APIs or server-side trigonometric distance queries.
+Privacy-first, full-world Base32 Geohash utilities.
+Supports discovery from <1 km up to global ("world") scale with zero paid APIs
+and zero backend trigonometric distance queries.
 """
 
-from typing import List, Tuple
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 _BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz"
 _BITS = (16, 8, 4, 2, 1)
+_KM_PER_DEG_LAT = 111.32
+GLOBAL_RADIUS_THRESHOLD_KM = 5000.0
 
 
 def truncate_coordinate(value: float, decimals: int = 3) -> float:
@@ -98,6 +102,18 @@ def decode_geohash_bounds(geohash: str) -> Tuple[float, float, float, float]:
     return lat_min, lat_max, lng_min, lng_max
 
 
+def get_geohash_dimensions_km(geohash: str) -> Tuple[float, float, float]:
+    """Return (height_km, width_km, min_span_km) for a geohash cell at its latitude."""
+    min_lat, max_lat, min_lng, max_lng = decode_geohash_bounds(geohash)
+    center_lat = (min_lat + max_lat) / 2.0
+    height_km = (max_lat - min_lat) * _KM_PER_DEG_LAT
+    width_km = max(
+        0.0,
+        (max_lng - min_lng) * _KM_PER_DEG_LAT * math.cos(math.radians(center_lat)),
+    )
+    return height_km, width_km, min(height_km, width_km)
+
+
 def get_geohash_neighbors(geohash: str) -> List[str]:
     """
     Compute the 8 adjacent neighboring geohash cells (N, NE, E, SE, S, SW, W, NW)
@@ -129,23 +145,56 @@ def get_geohash_neighbors(geohash: str) -> List[str]:
     return neighbors
 
 
-def get_search_prefixes(geohash: str, max_distance_km: float | None = None) -> List[str]:
+def get_search_plan(
+    geohash: Optional[str] = None,
+    max_distance_km: Optional[float] = None,
+    global_mode: bool = False,
+) -> Dict[str, Any]:
     """
-    Return the user's current geohash prefix plus its 8 neighboring cells.
-    Uses 5-char geohash (~5km cell, ~15km 3x3 grid) by default, and widens to
-    4-char prefix when max_distance_km > 15 km so broader discovery sliders still
-    work with pure string-prefix matching.
+    Build a full-world adaptive geohash query plan:
+    - Selects precision 5 down to 1 so the 3x3 cell grid guarantees coverage for
+      `max_distance_km` at the user's latitude.
+    - Switches to `mode="global"` for worldwide/continental discovery (>=5000 km or global_mode=True).
     """
-    clean_hash = geohash.strip().lower()
-    if not clean_hash:
-        raise ValueError("Geohash cannot be empty")
+    if global_mode or (
+        max_distance_km is not None and max_distance_km >= GLOBAL_RADIUS_THRESHOLD_KM
+    ):
+        return {"mode": "global", "precision": 0, "prefixes": []}
 
+    if not geohash or not geohash.strip():
+        raise ValueError("Geohash cannot be empty unless global_mode is enabled")
+
+    clean_hash = geohash.strip().lower()
     decode_geohash_bounds(clean_hash)
 
-    prefix_len = (
-        4
-        if (max_distance_km is not None and max_distance_km > 15 and len(clean_hash) >= 4)
-        else min(5, len(clean_hash))
-    )
-    prefix = clean_hash[:prefix_len]
-    return [prefix, *get_geohash_neighbors(prefix)]
+    max_precision = min(5, len(clean_hash))
+    if max_distance_km is None:
+        prefix = clean_hash[:max_precision]
+        return {
+            "mode": "prefix",
+            "precision": max_precision,
+            "prefixes": [prefix, *get_geohash_neighbors(prefix)],
+        }
+
+    if max_distance_km <= 0:
+        raise ValueError(f"max_distance_km must be positive, got {max_distance_km}")
+
+    for precision in range(max_precision, 0, -1):
+        candidate = clean_hash[:precision]
+        _, _, min_span_km = get_geohash_dimensions_km(candidate)
+        if min_span_km >= max_distance_km:
+            return {
+                "mode": "prefix",
+                "precision": precision,
+                "prefixes": [candidate, *get_geohash_neighbors(candidate)],
+            }
+
+    return {"mode": "global", "precision": 0, "prefixes": []}
+
+
+def get_search_prefixes(
+    geohash: str,
+    max_distance_km: Optional[float] = None,
+) -> List[str]:
+    """Return geohash prefixes for the 3x3 search grid (empty list for global mode)."""
+    return get_search_plan(geohash, max_distance_km=max_distance_km)["prefixes"]
